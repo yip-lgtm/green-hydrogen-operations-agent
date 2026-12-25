@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Green Hydrogen Plant Operations Agent — Carbon-Aware Scheduler (Simulation)</title>
+<style>
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;margin:0;background:#0f1a17;color:#e8f2ee}
+  .wrap{max-width:960px;margin:0 auto;padding:24px 16px 48px}
+  h1{font-size:26px;margin:0 0 6px}
+  .sub{color:#a9c6ba;margin:0 0 16px;line-height:1.5}
+  .badge{display:inline-block;background:#f5c542;color:#1a1a1a;font-weight:700;border-radius:6px;padding:2px 10px;font-size:13px;margin-bottom:12px}
+  .card{background:#16241f;border:1px solid #27443a;border-radius:12px;padding:18px;margin-bottom:16px}
+  .controls{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:18px}
+  label{display:block;font-weight:600;margin-bottom:6px}
+  .val{color:#7fe3b1;font-weight:700}
+  input[type=range]{width:100%}
+  .hint{color:#a9c6ba;font-size:13px;margin-top:4px}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}
+  .stat{background:#0f1a17;border:1px solid #27443a;border-radius:10px;padding:12px}
+  .stat .k{color:#a9c6ba;font-size:13px}
+  .stat .v{font-size:24px;font-weight:800;margin-top:2px}
+  .stat .d{color:#7fe3b1;font-size:13px;margin-top:2px}
+  svg{width:100%;height:auto;display:block}
+  .legend{font-size:13px;color:#a9c6ba;margin-top:8px}
+  .sw{display:inline-block;width:12px;height:12px;border-radius:3px;vertical-align:-1px;margin:0 4px 0 12px}
+  footer{color:#a9c6ba;font-size:13px;line-height:1.6}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <span class="badge">SIMULATION — NOT REAL PLANT DATA</span>
+  <h1>🌱 Green Hydrogen Plant Operations Agent</h1>
+  <p class="sub">Carbon-aware electrolyser scheduler. A 1&nbsp;MW electrolyser (50&nbsp;kWh/kg, 20% minimum load)
+  is scheduled hour-by-hour against a simulated day of electricity prices and renewable output.
+  The agent ranks hours by <b>price + carbon cost</b>, so it avoids hours that are cheap but dirty.
+  Drag the sliders and watch the schedule, the levelised cost of hydrogen (LCOH) and the CO<sub>2</sub> avoided
+  versus grey hydrogen change in real time.</p>
+
+  <div class="card controls">
+    <div>
+      <label>Daily H<sub>2</sub> target: <span class="val" id="targetVal">300 kg</span></label>
+      <input type="range" id="target" min="100" max="480" step="10" value="300">
+      <div class="hint">480 kg = running flat-out for 24 h. Lower target = more freedom to pick cheap, clean hours.</div>
+    </div>
+    <div>
+      <label>Carbon price: <span class="val" id="carbonVal">US$50 /t CO₂</span></label>
+      <input type="range" id="carbon" min="0" max="200" step="5" value="50">
+      <div class="hint">At US$0 the agent only chases price. Raise it and it shifts load into renewable-rich hours.</div>
+    </div>
+    <div>
+      <label>Renewable scenario: <span class="val" id="renewVal">100% (typical day)</span></label>
+      <input type="range" id="renew" min="50" max="150" step="5" value="100">
+      <div class="hint">Scales the simulated solar + wind share of grid supply (50% = dull, calm day; 150% = very windy/sunny).</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <svg id="chart" viewBox="0 0 920 340" role="img" aria-label="24 hour schedule chart"></svg>
+    <div class="legend">
+      <span class="sw" style="background:#2fbf71"></span>Electrolyser load (MW)
+      <span class="sw" style="background:#f5c542"></span>Electricity price (US$/kWh)
+      <span class="sw" style="background:#3d7ea6"></span>Renewable share of supply
+    </div>
+  </div>
+
+  <div class="stats">
+    <div class="stat"><div class="k">Hydrogen produced</div><div class="v" id="sKg">–</div><div class="d" id="sHours">–</div></div>
+    <div class="stat"><div class="k">LCOH (smart schedule)</div><div class="v" id="sLcoh">–</div><div class="d" id="sSaving">–</div></div>
+    <div class="stat"><div class="k">LCOH (uniform 24 h baseline)</div><div class="v" id="sBase">–</div><div class="d" id="sAvgPrice">–</div></div>
+    <div class="stat"><div class="k">CO₂ avoided vs grey H₂</div><div class="v" id="sCo2">–</div><div class="d" id="sCo2d">–</div></div>
+  </div>
+
+  <footer>
+    <p><b>How it works:</b> each hour is scored as <code>price + carbonPrice × 0.45 kgCO₂/kWh × (1 − renewableShare)</code>.
+    Hours are filled greedily from the lowest score until the daily target is met, respecting the 20% minimum-load
+    constraint (the stack never trickles below 0.2 MW). LCOH includes electricity plus annualised capex/opex
+    (US$1.2M capex, 20-year life, 3% opex — illustrative). Grey-hydrogen baseline: 10 kgCO₂ per kg H₂ (SMR).</p>
+    <p><b>Honesty note:</b> every number on this page comes from a simulated price/renewable day, not from a real plant.
+    It demonstrates the scheduling logic of the agent; it is not a cost quote for any real facility.</p>
+  </footer>
+</div>
+
+<script>
+"use strict";
+/* === CORE LOGIC (pure functions, also unit-checked in Node) === */
+var RATED_MW = 1.0, KWH_PER_KG = 50.0, MIN_LOAD = 0.20;
+var CAPEX_USD = 1200000, LIFE_YEARS = 20, OPEX_RATE = 0.03;
+var GREY_KGCO2_PER_KG = 10.0, GRID_KGCO2_PER_KWH = 0.45;
+
+function simulateDay(renewScale) {
+  var hours = [];
+  for (var h = 0; h < 24; h++) {
+    // Price: cheap overnight, midday solar dip, expensive evening peak (duck curve)
+    var price = 0.045
+      + 0.035 * Math.exp(-Math.pow(h - 19, 2) / 8)
+      - 0.020 * Math.exp(-Math.pow(h - 13, 2) / 10);
+    price = Math.max(0.015, price);
+    var solar = (h >= 6 && h <= 18) ? Math.max(0, Math.sin(Math.PI * (h - 6) / 12)) : 0;
+    var renewable = Math.min(1, (solar * 0.95 + 0.25) * renewScale); // solar + steady wind
+    hours.push({ hour: h, price: price, renewable: renewable });
+  }
+  return hours;
+}
+
+function plan(hours, targetKg, carbonPricePerTonne) {
+  var needKwh = targetKg * KWH_PER_KG;
+  var schedule = hours.map(function () { return 0; });
+  var carbonPerKwh = carbonPricePerTonne / 1000; // US$ per kg CO2
+  var ranked = hours.slice().sort(function (a, b) {
+    var sa = a.price + carbonPerKwh * GRID_KGCO2_PER_KWH * (1 - a.renewable);
+    var sb = b.price + carbonPerKwh * GRID_KGCO2_PER_KWH * (1 - b.renewable);
+    return sa - sb;
+  });
+  for (var i = 0; i < ranked.length && needKwh > 0; i++) {
+    var take = Math.min(RATED_MW * 1000, needKwh);
+    if (take < MIN_LOAD * RATED_MW * 1000) take = MIN_LOAD * RATED_MW * 1000; // never trickle
+    schedule[ranked[i].hour] = take / 1000; // MW
+    needKwh -= take;
+  }
+  return schedule;
+}
+
+function account(hours, schedule) {
+  var elecKwh = 0, elecCost = 0, gridKwh = 0;
+  hours.forEach(function (x) {
+    var kwh = schedule[x.hour] * 1000;
+    elecKwh += kwh;
+    elecCost += kwh * x.price;
+    gridKwh += kwh * (1 - x.renewable);
+  });
+  var kg = elecKwh / KWH_PER_KG;
+  var co2 = gridKwh * GRID_KGCO2_PER_KWH;
+  var annualised = CAPEX_USD * (1 / LIFE_YEARS + OPEX_RATE) / 365;
+  return {
+    kg: kg, elecKwh: elecKwh, elecCost: elecCost,
+    avgPrice: elecKwh ? elecCost / elecKwh : 0,
+    co2Kg: co2, avoidedKg: kg * GREY_KGCO2_PER_KG - co2,
+    lcoh: kg ? (elecCost + annualised) / kg : Infinity,
+    elecShare: elecCost / (elecCost + annualised)
+  };
+}
+
+function compute(targetKg, carbonPrice, renewScale) {
+  var hours = simulateDay(renewScale);
+  var schedule = plan(hours, targetKg, carbonPrice);
+  var smart = account(hours, schedule);
+  var flatMw = Math.min(RATED_MW, targetKg * KWH_PER_KG / 24 / 1000);
+  var naive = account(hours, hours.map(function () { return flatMw; }));
+  return { hours: hours, schedule: schedule, smart: smart, naive: naive,
+           onHours: schedule.filter(function (mw) { return mw > 0; }).length,
+           savingPct: (1 - smart.lcoh / naive.lcoh) * 100 };
+}
+/* === END CORE LOGIC === */
+
+if (typeof document !== "undefined") {
+  var $ = function (id) { return document.getElementById(id); };
+  function fmt(n, d) { return n.toFixed(d); }
+
+  function draw(r) {
+    var W = 920, H = 340, padL = 46, padR = 46, padT = 18, padB = 34;
+    var iw = W - padL - padR, ih = H - padT - padB, bw = iw / 24;
+    var maxPrice = Math.max.apply(null, r.hours.map(function (x) { return x.price; })) * 1.15;
+    var s = "";
+    // renewable area (share 0..1)
+    var area = "M" + padL + "," + (padT + ih);
+    r.hours.forEach(function (x, i) {
+      area += " L" + (padL + (i + 0.5) * bw) + "," + (padT + ih * (1 - x.renewable));
+    });
+    area += " L" + (padL + iw) + "," + (padT + ih) + " Z";
+    s += '<path d="' + area + '" fill="#3d7ea6" opacity="0.35"/>';
+    // schedule bars (0..1 MW)
+    r.schedule.forEach(function (mw, i) {
+      if (mw <= 0) return;
+      var bh = ih * mw / RATED_MW;
+      s += '<rect x="' + (padL + i * bw + 2) + '" y="' + (padT + ih - bh) + '" width="' + (bw - 4) +
+           '" height="' + bh + '" rx="3" fill="#2fbf71"/>';
+    });
+    // price line
+    var line = r.hours.map(function (x, i) {
+      return (i ? "L" : "M") + (padL + (i + 0.5) * bw) + "," + (padT + ih * (1 - x.price / maxPrice));
+    }).join(" ");
+    s += '<path d="' + line + '" fill="none" stroke="#f5c542" stroke-width="2.5"/>';
+    r.hours.forEach(function (x, i) {
+      s += '<circle cx="' + (padL + (i + 0.5) * bw) + '" cy="' + (padT + ih * (1 - x.price / maxPrice)) +
+           '" r="3" fill="#f5c542"/>';
+      if (i % 3 === 0) s += '<text x="' + (padL + (i + 0.5) * bw) + '" y="' + (H - 12) +
+        '" fill="#a9c6ba" font-size="12" text-anchor="middle">' + (i < 10 ? "0" : "") + i + ":00</text>";
+    });
+    s += '<text x="6" y="' + (padT + 4) + '" fill="#a9c6ba" font-size="12">1 MW</text>';
+    s += '<text x="6" y="' + (padT + ih) + '" fill="#a9c6ba" font-size="12">0</text>';
+    s += '<text x="' + (W - padR + 6) + '" y="' + (padT + 4) + '" fill="#f5c542" font-size="12">$' + fmt(maxPrice, 3) + '</text>';
+    s += '<line x1="' + padL + '" y1="' + (padT + ih) + '" x2="' + (padL + iw) + '" y2="' + (padT + ih) + '" stroke="#27443a"/>';
+    $("chart").innerHTML = s;
+  }
+
+  function update() {
+    var target = +$("target").value, carbon = +$("carbon").value, renew = +$("renew").value;
+    $("targetVal").textContent = target + " kg";
+    $("carbonVal").textContent = "US$" + carbon + " /t CO₂";
+    $("renewVal").textContent = renew + "%" + (renew === 100 ? " (typical day)" : renew < 100 ? " (dull / calm)" : " (windy / sunny)");
+    var r = compute(target, carbon, renew / 100);
+    draw(r);
+    $("sKg").textContent = fmt(r.smart.kg, 0) + " kg";
+    $("sHours").textContent = "running " + r.onHours + " of 24 hours";
+    $("sLcoh").textContent = "US$" + fmt(r.smart.lcoh, 2) + "/kg";
+    $("sSaving").textContent = fmt(r.savingPct, 1) + "% below uniform baseline";
+    $("sBase").textContent = "US$" + fmt(r.naive.lcoh, 2) + "/kg";
+    $("sAvgPrice").textContent = "avg electricity US$" + fmt(r.smart.avgPrice, 3) + "/kWh paid";
+    $("sCo2").textContent = fmt(r.smart.avoidedKg, 0) + " kg/day";
+    $("sCo2d").textContent = "own emissions " + fmt(r.smart.co2Kg, 0) + " kg vs grey " + fmt(r.smart.kg * 10, 0) + " kg";
+  }
+  ["target", "carbon", "renew"].forEach(function (id) { $(id).addEventListener("input", update); });
+  update();
+}
+</script>
+</body>
+</html>
